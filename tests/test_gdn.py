@@ -186,6 +186,53 @@ def test_inverse_survives_correlated_keys():
     assert ((eye + n) @ inverse - eye).abs().max() < 1e-9
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_half_precision_inverse_is_the_fp32_one_cast_down(dtype):
+    """Neither the CUDA nor the CPU triangular solve has a half-precision kernel.
+    The solve runs in fp32 and only its result is cast, so a half input gets
+    exactly the fp32 answer at its own precision, not an error."""
+    torch.manual_seed(0)
+    n = ((torch.randn(2, 3, 32, 32) * 0.3).tril(-1)).to(dtype)
+    got = inv_unit(n)
+    assert got.dtype == dtype
+    assert torch.equal(got, inv_unit(n.float()).to(dtype))
+
+
+def test_an_fp32_inverse_is_the_solve_it_always_was():
+    torch.manual_seed(0)
+    n = (torch.randn(2, 3, 32, 32) * 0.3).tril(-1)
+    eye = torch.eye(32).expand_as(n)
+    expected = torch.linalg.solve_triangular(n, eye, upper=False, unitriangular=True)
+    assert torch.equal(inv_unit(n), expected)
+
+
+def test_the_chunkwise_path_runs_in_half_precision():
+    """It used to stop at the solve with NotImplementedError."""
+    torch.manual_seed(0)
+    inputs = make_inputs(LAYOUTS["shared_key"], dtype=torch.float32)
+    full, _ = chunk_gated_delta(*inputs, 32)
+    half, _ = chunk_gated_delta(*(t.bfloat16() for t in inputs), 32)
+    assert half.dtype == torch.bfloat16 and torch.isfinite(half).all()
+    # bf16 carries 8 bits of mantissa: a gross bound, there to catch a wrong
+    # answer rather than to grade a precision.
+    assert ((half.float() - full).norm() / full.norm()).item() < 0.05
+
+
+
+@pytest.mark.parametrize("decay", ["shared", "per_state"])
+def test_both_decay_routes_run_under_autocast(decay):
+    """Under autocast the shared route survived by accident -- `rel` is fp32 and
+    promotes its matrix before the solve -- while the per-state route solves
+    before it damps, was handed a bf16 matrix, and raised.  Both run now."""
+    torch.manual_seed(0)
+    inputs = make_inputs(LAYOUTS["shared_key"], dtype=torch.float32, decay=decay)
+    full, _ = chunk_gated_delta(*inputs, 32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        mixed, _ = chunk_gated_delta(*inputs, 32)
+    assert torch.isfinite(mixed).all()
+    assert ((mixed.float() - full).norm() / full.norm()).item() < 0.05
+
+
 # ── kernel vs oracle ──────────────────────────────────────────────────────
 
 
@@ -1309,7 +1356,7 @@ def fresh_query(layout, seed, **kwargs):
 
 @pytest.mark.parametrize("name", ["shared_key", "crossed_2x4", "single"])
 def test_reread_with_the_original_query_is_the_readout(name):
-    """Bit for bit, not within tolerance: the readout IS `_readout(q, cache)`."""
+    """Bit for bit, not within tolerance: the readout IS `read_chunks(q, cache)`."""
     torch.manual_seed(0)
     layout = LAYOUTS[name]
     q, k, v, beta, log_alpha = make_inputs(layout)
@@ -1617,3 +1664,85 @@ def test_chunkwise_matches_sequential_on_cuda():
     out_chunk, _ = chunk_gated_delta(q, k, v, beta, log_alpha, 32)
     out_seq, _ = sequential_gated_delta(q, k, v, beta, log_alpha)
     assert (out_chunk - out_seq).abs().max().item() < EXACT
+
+
+# ── the loop-free halves (§3.6.1) ─────────────────────────────────────────
+
+
+def _count_calls(monkeypatch, reference, name, calls):
+    original = getattr(reference, name)
+
+    def counted(*args, **kwargs):
+        calls[name] = calls.get(name, 0) + 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reference, name, counted)
+
+
+def test_the_pass_runs_whatever_halves_the_module_holds(monkeypatch):
+    """The seam is the lookup.  Wrap a half on the module and the kernel, a
+    re-read and the layer (which imported the kernel by name) all run the
+    wrapper; if any of them bound the function early, this is what breaks."""
+    import lumen.gdn.reference as reference
+
+    calls: dict = {}
+    _count_calls(monkeypatch, reference, "prepare_chunks", calls)
+    _count_calls(monkeypatch, reference, "read_chunks", calls)
+
+    torch.manual_seed(0)
+    q, k, v, beta, log_alpha = make_inputs(LAYOUTS["crossed_2x4"], seq_len=100)
+    _, _, cache = chunk_gated_delta(q, k, v, beta, log_alpha, 16, return_cache=True)
+    reread_gated_delta(q, cache)
+    assert calls == {"prepare_chunks": 1, "read_chunks": 2}
+
+    make_layer()(torch.randn(2, 40, 64, dtype=torch.float64))
+    assert calls == {"prepare_chunks": 2, "read_chunks": 3}
+
+
+@pytest.mark.parametrize("decay", ["shared", "per_state"])
+def test_one_graph_serves_every_chunk_count(monkeypatch, decay):
+    """What the seam is for.  Compiled with dynamic shapes, each half traces
+    once, with no graph break, for every chunk count -- where compiling the
+    whole pass unrolls the loop and specialises the graph to the count.  Padded
+    lengths take the padding branch, and so one graph more between them.
+
+    The backend only counts and replays the traced graph, so this holds the
+    tracing claim without a C++ or Triton compiler; what a real backend makes
+    of the graph is the caller's to measure."""
+    import lumen.gdn.reference as reference
+    from torch._dynamo.testing import CompileCounter
+
+    layout = LAYOUTS["crossed_2x4"]
+    # 5, 7 and 9 chunks, then three padded lengths.  No length or chunk count
+    # equals any other size here (batch 2, G_k 2, m 4, C 16, d_k 16, d_v 12, and
+    # the folded value width m*d_v = 48): dynamo gives equal sizes one symbol
+    # ("duck sizing"), so a length that happened to equal one of them buys one
+    # extra, general graph the first time the two part.
+    lengths = (80, 112, 144, 70, 100, 130)
+    cases = []
+    for index, length in enumerate(lengths):
+        torch.manual_seed(index)
+        inputs = make_inputs(layout, seq_len=length, decay=decay)
+        cases.append((inputs, chunk_gated_delta(*inputs, 16)))
+
+    torch._dynamo.reset()
+    counters = {"prepare_chunks": CompileCounter(), "read_chunks": CompileCounter()}
+    for name, counter in counters.items():
+        compiled = torch.compile(
+            getattr(reference, name), backend=counter, dynamic=True, fullgraph=True
+        )
+        monkeypatch.setattr(reference, name, compiled)
+    try:
+        for count, (inputs, (out, state)) in enumerate(cases, start=1):
+            got_out, got_state = chunk_gated_delta(*inputs, 16)
+            assert (got_out - out).abs().max().item() < EXACT
+            assert (got_state - state).abs().max().item() < EXACT
+            if count == 3:                    # every unpadded length seen
+                assert {n: c.frame_count for n, c in counters.items()} == {
+                    "prepare_chunks": 1,
+                    "read_chunks": 1,
+                }
+        assert counters["prepare_chunks"].frame_count == 2
+        assert counters["read_chunks"].frame_count == 1
+    finally:
+        torch._dynamo.reset()

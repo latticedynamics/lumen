@@ -585,6 +585,73 @@ because both are expensive to rediscover:
   iteration*, and on this layer's shapes that memory traffic dominated the
   step.
 
+**Half-precision input is solved in fp32** (0.8.3). Neither torch's CUDA nor its
+CPU triangular solve has a bf16 or fp16 kernel, so `inv_unit` solves such input
+in fp32 and casts the result back. Before that the path could not run on
+half-precision tensors at all, and under autocast it ran on one decay route by
+accident: the shared route multiplies its matrix by `rel`, which is fp32, and
+that promotes it before the solve; the per-state route (§3.4.1) solves first
+and damps after, so autocast handed it a bf16 matrix and it raised. fp32 and
+fp64 input take the solve unchanged. It is a rule about the dtype, not a check
+of the device.
+
+### 3.6.1 The loop-free halves are a seam, and the library does not compile them
+
+`torch.compile` is not a backend here (`docs/GDN.md`): Lumen has no code for it
+and no config field, and a caller who wants it compiles the trunk. That route
+unrolls the chunk loop into the graph, which specialises the graph to the chunk
+count, so every distinct sequence length is its own compilation. A trainer
+whose batch widths change every step -- packing to a token budget is the common
+case -- meets the recompile limit at once.
+
+The chunkwise pass is three parts, and only the middle one has a loop:
+everything state-free (`prepare_chunks`: padding, decay absorption, the UT/WY
+transform, the per-chunk transition and carry), the loop of one matmul per
+chunk, and the readout (`read_chunks`). The outer two are separate functions,
+and `chunk_gated_delta` looks both up on the module at call time. That lookup is
+the seam. A caller replaces either one there, with a copy compiled under
+dynamic shapes for instance, and the layer runs it while the loop between them
+stays eager. Each half then traces once for every chunk count.
+
+What was decided, and on what evidence:
+
+- **The library exposes the seam and does not use it.** Compiling inside Lumen
+  would couple it to torch's compiler and that compiler's private
+  configuration, which change between versions, and Lumen does not pin torch.
+  The caller holds that coupling, along with the measurement that justifies it.
+- **The split moves code and changes no arithmetic.** The operations are the
+  same and in the same order, so the eager pass is bit-identical to 0.8.2's:
+  outputs, final states, re-reads, every read-cache field and every input
+  gradient, `torch.equal`, across both decay routes, padded and unpadded
+  lengths, with an incoming state and without, in fp32 and fp64. That was
+  checked against the 0.8.2 module loaded beside this one, not only against
+  the oracle.
+- **`prepare_chunks` returns a `NamedTuple`** (`ChunkPlan`), which crosses a
+  compiled boundary with no pytree registration. `read_chunks` keeps the read
+  cache as its input: compiled with dynamic shapes it is one graph for every
+  length, cache and all. That was checked rather than assumed, because an
+  integer field such as the cache's `seq_len` is the kind of thing a compiler
+  can specialise on. What does add a graph is layout. Padding copies the
+  queries, so through the layer a padded call reaches `read_chunks` with a
+  different memory layout from an unpadded one, and a compiled function guards
+  on layout. `prepare_chunks` also branches on padding, so the whole layer
+  compiles four graphs (two per half), each once.
+- **Held by tests.** The kernel, a re-read and the layer all run whatever the
+  module holds (`test_the_pass_runs_whatever_halves_the_module_holds`), and each
+  half traces once, with no graph break, across chunk counts
+  (`test_one_graph_serves_every_chunk_count`). That test's backend only counts,
+  so a CPU runner checks it.
+
+**Measured, on one machine.** A Pascal GPU with no tensor cores, fp32, training
+a 0.8B-parameter model built from these layers whose other loop-free modules
+(projections, norms, MLPs) were already compiled. Compiling these two halves as
+well moved a step from about 774 to about 830 tokens per second, with gradients
+within 1.2e-5 relative of eager. That figure came from a prototype of this
+split with the same arithmetic, and its direction is the claim. The mechanism
+is fusing the elementwise work around the matmuls, which was about a third of
+an eager step on that card. (The card is below the compute capability
+inductor accepts by default; the run lifted that check itself, outside Lumen.)
+
 ### 3.7 Bit-exactness before adoption
 
 The consolidated layer must reproduce the originating lineage's outputs to

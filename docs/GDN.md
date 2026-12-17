@@ -559,6 +559,64 @@ Whether a given torch build can compile for Metal at all is something to try
 rather than to look up; the measurements above are from torch 2.15, and the
 suite skips its compiled tests, with the reason, on a build that cannot.
 
+#### Compiling only the loop-free halves
+
+When the sequence length changes from call to call (packed rows, a token
+budget, rows of every length), compiling the trunk compiles again at every new
+chunk count. The chunkwise pass has two parts with no loop in them, and they are
+separate functions so that a caller can compile those alone:
+
+- `prepare_chunks`: padding, decay absorption, the UT/WY transform, and the
+  per-chunk transition and carry
+- `read_chunks`: the readout over every chunk
+
+`chunk_gated_delta` and `reread_gated_delta` look both up on
+`lumen.gdn.reference` when they are called, so the layer's forward and `reread`
+run whatever is there (`step` is the sequential recurrence and uses neither).
+Replace them and the chunk loop between them stays eager:
+
+```python
+import torch
+import torch._dynamo
+
+import lumen.gdn.reference as reference
+
+torch._dynamo.config.automatic_dynamic_shapes = False   # see the third point
+
+for name in ("prepare_chunks", "read_chunks"):
+    setattr(reference, name, torch.compile(getattr(reference, name), dynamic=True))
+```
+
+Compiled with `dynamic=True`, each half traces once, with no graph break, for
+every chunk count. Three things to know:
+
+- **Padded and unpadded lengths are two graphs of each half.** A length that
+  does not fill its last chunk takes the padding branch of `prepare_chunks`.
+  Padding also copies the queries, which gives `read_chunks` a different memory
+  layout from an unpadded call's, and a compiled function guards on layout.
+  Through the layer that comes to four graphs in all, each compiled once.
+- **Equal sizes share a symbol.** Dynamo gives dimensions of equal size one
+  symbol ("duck sizing"). If a length or chunk count happens to equal another
+  dimension the first time, a second, general graph is compiled when the two
+  first differ. It is a one-time cost.
+  `torch.fx.experimental._config.use_duck_shape = False` turns the sharing off.
+- **Checkpointing needs `automatic_dynamic_shapes` off.** With blocks under
+  non-reentrant `torch.utils.checkpoint`, the setting must be off. When it is
+  on, a block's recompute can pick a different cached graph from the one its
+  forward ran, and the checkpoint raises `CheckpointError` ("recomputed tensors
+  have different metadata"). `dynamic=True` from the first call makes the
+  setting unnecessary.
+
+The compiled halves compute the same function as the eager ones and, like any
+compiled route, move your numbers at fp32 round-off. Record whether a run was
+compiled.
+
+On one machine, a Pascal GPU with no tensor cores in fp32, compiling the halves
+added about 7% to a training step whose other loop-free modules were already
+compiled. The gain is fusion of the elementwise work around the matmuls, the
+same mechanism as above, so it shrinks as the matmuls take a larger share of
+the step. Measure on your own device.
+
 ## Verifying it yourself
 
 The suite holds the layer to the acceptance conditions in the design record: the

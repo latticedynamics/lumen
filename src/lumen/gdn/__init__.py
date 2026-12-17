@@ -16,7 +16,10 @@ position against a streaming state.
 
 The kernels in :mod:`lumen.gdn.reference` are not exported.  Reuse is by
 subclassing — override ``_features``, ``_scan``, ``_out`` or ``_reread_query``
-— and tests import the kernels by path.
+— and tests import the kernels by path.  The one exception is the chunkwise
+pass's two loop-free halves, ``prepare_chunks`` and ``read_chunks``, which are
+replaced on that module itself so that a caller can compile them while the
+chunk loop stays eager (``docs/GDN.md``, "Compiling only the loop-free halves").
 """
 
 from __future__ import annotations
