@@ -120,6 +120,7 @@ bounded by 2 however long the chunk.  Hence: solve then damp.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -303,13 +304,15 @@ class ReadCache:
     seq_len: int
 
 
-def _readout(q: torch.Tensor, cache: ReadCache) -> torch.Tensor:
+def read_chunks(q: torch.Tensor, cache: ReadCache) -> torch.Tensor:
     """`q` already chunked, `(B, G_k, m, N, C, d_k)` → `(B, G_k, m, T, d_v)`.
 
     The ONLY place the readout is written.  :func:`chunk_gated_delta` calls it
     for its own output and :func:`reread_gated_delta` calls it for a re-read,
     so the two cannot drift: a re-read with the original query is the readout,
     bit for bit, by construction rather than by test.
+
+    The second of the pass's two loop-free halves; see :func:`prepare_chunks`.
     """
     chunk_size = q.shape[-2]
     causal = torch.ones(
@@ -334,64 +337,61 @@ def _readout(q: torch.Tensor, cache: ReadCache) -> torch.Tensor:
 # ── the recurrence ────────────────────────────────────────────────────────
 
 
-def chunk_gated_delta(
+class ChunkPlan(NamedTuple):
+    """Everything :func:`chunk_gated_delta` computes before its loop.
+
+    Shapes, with `N` chunks of `C` and `D` the decay's state axis (`1` or `m`)::
+
+        q           [B, G_k, m, N, C, d_k]   queries, padded and chunked
+        k_t         [B, G_k, 1, N, d_k, C]   keys, transposed
+        w           [B, G_k, D, N, C, d_k]   `W_hat`, the state-correction rows
+        pseudo      [B, G_k, m, N, C, d_v]   `P_hat`, the uncorrected pseudo-values
+        gamma       [B, G_k, D, N, C]        cumulative in-chunk decay
+        rel         [B, G_k, D, N, C, C]     `exp(g_t - g_i)`
+        transition  [B, G_k, D, N, d_k, d_k] `E_hat`, one per chunk
+        carry       [B, G_k, m, N, d_k, d_v] `F_hat`, one per chunk
+
+    A tuple rather than a dataclass so it crosses a compiled boundary with no
+    pytree registration.
+    """
+
+    q: torch.Tensor
+    k_t: torch.Tensor
+    w: torch.Tensor
+    pseudo: torch.Tensor
+    gamma: torch.Tensor
+    rel: torch.Tensor
+    transition: torch.Tensor
+    carry: torch.Tensor
+
+
+def prepare_chunks(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     beta: torch.Tensor,
     log_alpha: torch.Tensor,
     chunk_size: int,
-    state: torch.Tensor | None = None,
-    return_cache: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, ReadCache]:
-    """Chunkwise-parallel gated delta rule.
+) -> ChunkPlan:
+    """The state-free half of :func:`chunk_gated_delta`, batched over all chunks.
 
-    Args:
-        q: `(B, G_k, m, T, d_k)`, unit-norm.
-        k: `(B, G_k, 1, T, d_k)`, unit-norm.
-        v: `(B, G_k, m, T, d_v)` — see :func:`assign_values`.
-        beta: `(B, G_k, 1, T)` write strength.  The `1` is **forced**: `beta`
-            enters the UT/WY inverse the key group shares.
-        log_alpha: `(B, G_k, 1, T)` for one timescale per key group, or
-            `(B, G_k, m, T)` to give every state its own.  Log decay, `<= 0`.
-        chunk_size: `C`, a power of two dividing `T`.
-        state: `(B, G_k, m, d_k, d_v)` incoming state, or ``None`` for zeros.
-        return_cache: also return the :class:`ReadCache` -- the q-free half of
-            the readout -- so the same trajectory can be read again with a
-            fresh query by :func:`reread_gated_delta`.  Off by default, and
-            when off the return is exactly what it was before the cache
-            existed.
+    Padding, decay absorption, the UT/WY transform and the per-chunk transition
+    and carry: everything the pass computes before its loop, none of which
+    depends on the state.  Shapes as :func:`chunk_gated_delta` takes them, which
+    checks them first; this function does not check them again.
 
-    Returns:
-        `(B, G_k, m, T, d_v)` outputs and the `(B, G_k, m, d_k, d_v)` final
-        state; with ``return_cache`` the :class:`ReadCache` as a third element.
-
-    Raises:
-        ValueError: if the state axis of `beta` or `log_alpha` is neither `1`
-            nor (for `log_alpha`) `m`.  Checked rather than broadcast: a wide
-            `log_alpha` used to flow through several `[:, :, 0]` slices that
-            silently applied **state 0's decay to every state** and returned a
-            plausible tensor of the right shape.  A wrong answer that does not
-            raise is the one failure this module can least afford.
+    It and :func:`read_chunks` are the pass's two loop-free halves, and that is
+    why they are separate functions.  :func:`chunk_gated_delta` looks both up on
+    this module at call time, so a caller may wrap them -- in ``torch.compile``
+    with dynamic shapes, say -- and the layer then runs the wrapped versions
+    while the chunk loop stays eager.  Compiled that way, one graph serves every
+    sequence length, where compiling the whole pass unrolls the loop and
+    specialises the graph to the chunk count.  Lumen itself never compiles
+    them; see ``docs/GDN.md``.
     """
     batch, n_key_groups, per_group, seq_len, d_k = q.shape
     d_v = v.shape[-1]
-
-    if beta.shape[2] != 1:
-        raise ValueError(
-            f"beta must be per key group, got state axis {beta.shape[2]}; it "
-            f"enters the UT/WY inverse that the key group shares, so varying it "
-            f"per state would need a different inverse per state"
-        )
     n_decay = log_alpha.shape[2]
-    if n_decay not in (1, per_group):
-        raise ValueError(
-            f"log_alpha's state axis must be 1 (one timescale per key group) or "
-            f"{per_group} (one per state), got {n_decay}"
-        )
-    # Which of the two routes above.  The shared case keeps the shipped path
-    # exactly -- decay folded in before the solve -- because every experimental
-    # record downstream was produced by it.
     per_state_decay = n_decay != 1
 
     # A sequence that does not fill its last chunk is padded rather than
@@ -488,6 +488,76 @@ def chunk_gated_delta(
     ) - k_t @ (exit_decay[..., None] * w)
     carry = k_t @ (exit_decay[..., None] * pseudo)
 
+    return ChunkPlan(q, k_t, w, pseudo, gamma, rel, transition, carry)
+
+
+def chunk_gated_delta(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    log_alpha: torch.Tensor,
+    chunk_size: int,
+    state: torch.Tensor | None = None,
+    return_cache: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, ReadCache]:
+    """Chunkwise-parallel gated delta rule.
+
+    Args:
+        q: `(B, G_k, m, T, d_k)`, unit-norm.
+        k: `(B, G_k, 1, T, d_k)`, unit-norm.
+        v: `(B, G_k, m, T, d_v)` — see :func:`assign_values`.
+        beta: `(B, G_k, 1, T)` write strength.  The `1` is **forced**: `beta`
+            enters the UT/WY inverse the key group shares.
+        log_alpha: `(B, G_k, 1, T)` for one timescale per key group, or
+            `(B, G_k, m, T)` to give every state its own.  Log decay, `<= 0`.
+        chunk_size: `C`, a power of two dividing `T`.
+        state: `(B, G_k, m, d_k, d_v)` incoming state, or ``None`` for zeros.
+        return_cache: also return the :class:`ReadCache` -- the q-free half of
+            the readout -- so the same trajectory can be read again with a
+            fresh query by :func:`reread_gated_delta`.  Off by default, and
+            when off the return is exactly what it was before the cache
+            existed.
+
+    Returns:
+        `(B, G_k, m, T, d_v)` outputs and the `(B, G_k, m, d_k, d_v)` final
+        state; with ``return_cache`` the :class:`ReadCache` as a third element.
+
+    Raises:
+        ValueError: if the state axis of `beta` or `log_alpha` is neither `1`
+            nor (for `log_alpha`) `m`.  Checked rather than broadcast: a wide
+            `log_alpha` used to flow through several `[:, :, 0]` slices that
+            silently applied **state 0's decay to every state** and returned a
+            plausible tensor of the right shape.  A wrong answer that does not
+            raise is the one failure this module can least afford.
+    """
+    batch, n_key_groups, per_group, seq_len, d_k = q.shape
+    d_v = v.shape[-1]
+
+    if beta.shape[2] != 1:
+        raise ValueError(
+            f"beta must be per key group, got state axis {beta.shape[2]}; it "
+            f"enters the UT/WY inverse that the key group shares, so varying it "
+            f"per state would need a different inverse per state"
+        )
+    n_decay = log_alpha.shape[2]
+    if n_decay not in (1, per_group):
+        raise ValueError(
+            f"log_alpha's state axis must be 1 (one timescale per key group) or "
+            f"{per_group} (one per state), got {n_decay}"
+        )
+    # Which of the two routes above.  The shared case keeps the shipped path
+    # exactly -- decay folded in before the solve -- because every experimental
+    # record downstream was produced by it.  `prepare_chunks` reads the same
+    # axis and takes the same route; the loop below needs it for its own layout.
+    per_state_decay = n_decay != 1
+
+    # Looked up on the module at call time, as `read_chunks` is below: wrapping
+    # either one here is the documented way to compile the loop-free halves.
+    chunks = prepare_chunks(q, k, v, beta, log_alpha, chunk_size)
+    n_chunks = chunks.q.shape[3]
+    transition, carry = chunks.transition, chunks.carry
+
     # ── the only sequential part: one matmul per chunk ────────────────────
     # unbind, NOT transition[..., n, :, :].  Slicing inside the loop makes
     # autograd allocate and accumulate into a full-size zero buffer once *per
@@ -546,14 +616,19 @@ def chunk_gated_delta(
         )
 
     # ── readout, all chunks at once ───────────────────────────────────────
-    u = pseudo - w @ unfolded
+    u = chunks.pseudo - chunks.w @ unfolded
     # Everything the readout needs except `q`.  The readout IS a re-read with
-    # the original query -- one body in `_readout`, so a re-read cannot drift
+    # the original query -- one body in `read_chunks`, so a re-read cannot drift
     # from the output it claims to reproduce.
     cache = ReadCache(
-        unfolded=unfolded, u=u, k_t=k_t, gamma=gamma, rel=rel, seq_len=seq_len
+        unfolded=unfolded,
+        u=u,
+        k_t=chunks.k_t,
+        gamma=chunks.gamma,
+        rel=chunks.rel,
+        seq_len=seq_len,
     )
-    out = _readout(q, cache)
+    out = read_chunks(chunks.q, cache)
 
     if return_cache:
         return out, memory, cache
@@ -592,7 +667,7 @@ def reread_gated_delta(q: torch.Tensor, cache: ReadCache) -> torch.Tensor:
     if remainder:
         q = F.pad(q, (0, 0, 0, chunk_size - remainder))
     q = q.reshape(batch, n_key_groups, per_group, n_chunks, chunk_size, d_k)
-    return _readout(q, cache)
+    return read_chunks(q, cache)
 
 
 def read_gated_delta(q: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
