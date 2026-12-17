@@ -585,6 +585,16 @@ because both are expensive to rediscover:
   iteration*, and on this layer's shapes that memory traffic dominated the
   step.
 
+**Half-precision input is solved in fp32** (0.8.3). Neither torch's CUDA nor its
+CPU triangular solve has a bf16 or fp16 kernel, so `inv_unit` solves such input
+in fp32 and casts the result back. Before that the path could not run on
+half-precision tensors at all, and under autocast it ran on one decay route by
+accident: the shared route multiplies its matrix by `rel`, which is fp32, and
+that promotes it before the solve; the per-state route (§3.4.1) solves first
+and damps after, so autocast handed it a bf16 matrix and it raised. fp32 and
+fp64 input take the solve unchanged. It is a rule about the dtype, not a check
+of the device.
+
 ### 3.7 Bit-exactness before adoption
 
 The consolidated layer must reproduce the originating lineage's outputs to

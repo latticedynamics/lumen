@@ -203,7 +203,21 @@ def inv_unit(matrix: torch.Tensor) -> torch.Tensor:
     upper triangle are ignored and it goes in as-is.
 
     This is the hot path.
+
+    Half-precision input is solved in fp32 and cast back.  Neither the CUDA nor
+    the CPU triangular solve has a bf16 or fp16 kernel -- both raise
+    ``NotImplementedError`` -- so without this the chunkwise path cannot run on
+    half-precision tensors at all.  Under autocast its two routes differed by
+    accident: the shared route's matrix is multiplied by `rel`, which is fp32,
+    and that promotes it back before the solve; the per-state route solves
+    first and damps after, so autocast handed it a bf16 matrix and it raised.
+    It is a dtype rule, not a device check: no device is consulted, and fp32
+    and fp64 input take the solve below unchanged.  The object solved is
+    bounded by 2 (module docstring), so fp32 holds it whatever the input
+    precision was.
     """
+    if matrix.dtype in (torch.float16, torch.bfloat16):
+        return inv_unit(matrix.float()).to(matrix.dtype)
     eye = torch.eye(
         matrix.shape[-1], device=matrix.device, dtype=matrix.dtype
     ).expand_as(matrix)

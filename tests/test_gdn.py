@@ -186,6 +186,53 @@ def test_inverse_survives_correlated_keys():
     assert ((eye + n) @ inverse - eye).abs().max() < 1e-9
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_half_precision_inverse_is_the_fp32_one_cast_down(dtype):
+    """Neither the CUDA nor the CPU triangular solve has a half-precision kernel.
+    The solve runs in fp32 and only its result is cast, so a half input gets
+    exactly the fp32 answer at its own precision, not an error."""
+    torch.manual_seed(0)
+    n = ((torch.randn(2, 3, 32, 32) * 0.3).tril(-1)).to(dtype)
+    got = inv_unit(n)
+    assert got.dtype == dtype
+    assert torch.equal(got, inv_unit(n.float()).to(dtype))
+
+
+def test_an_fp32_inverse_is_the_solve_it_always_was():
+    torch.manual_seed(0)
+    n = (torch.randn(2, 3, 32, 32) * 0.3).tril(-1)
+    eye = torch.eye(32).expand_as(n)
+    expected = torch.linalg.solve_triangular(n, eye, upper=False, unitriangular=True)
+    assert torch.equal(inv_unit(n), expected)
+
+
+def test_the_chunkwise_path_runs_in_half_precision():
+    """It used to stop at the solve with NotImplementedError."""
+    torch.manual_seed(0)
+    inputs = make_inputs(LAYOUTS["shared_key"], dtype=torch.float32)
+    full, _ = chunk_gated_delta(*inputs, 32)
+    half, _ = chunk_gated_delta(*(t.bfloat16() for t in inputs), 32)
+    assert half.dtype == torch.bfloat16 and torch.isfinite(half).all()
+    # bf16 carries 8 bits of mantissa: a gross bound, there to catch a wrong
+    # answer rather than to grade a precision.
+    assert ((half.float() - full).norm() / full.norm()).item() < 0.05
+
+
+
+@pytest.mark.parametrize("decay", ["shared", "per_state"])
+def test_both_decay_routes_run_under_autocast(decay):
+    """Under autocast the shared route survived by accident -- `rel` is fp32 and
+    promotes its matrix before the solve -- while the per-state route solves
+    before it damps, was handed a bf16 matrix, and raised.  Both run now."""
+    torch.manual_seed(0)
+    inputs = make_inputs(LAYOUTS["shared_key"], dtype=torch.float32, decay=decay)
+    full, _ = chunk_gated_delta(*inputs, 32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        mixed, _ = chunk_gated_delta(*inputs, 32)
+    assert torch.isfinite(mixed).all()
+    assert ((mixed.float() - full).norm() / full.norm()).item() < 0.05
+
+
 # ── kernel vs oracle ──────────────────────────────────────────────────────
 
 
